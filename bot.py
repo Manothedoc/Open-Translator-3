@@ -14,14 +14,17 @@ load_dotenv()
 
 TOKEN = os.getenv("DISCORD_TOKEN")
 DATA_FILE = "settings.json"
+UNLOCK_ROLE_NAME = "All Players"
 
-# Supported languages: (Display Label with Flag, Google Translate code)
+# Supported languages: (Display Label with Flag, unique option value)
+# Discord allows max 25 options in a single Select dropdown, and every value must be unique.
 LANGUAGES = [
     ("🇺🇸 English", "en"),
     ("🇪🇸 Spanish", "es"),
     ("🇫🇷 French", "fr"),
     ("🇩🇪 German", "de"),
-    ("🇵🇹 Portuguese", "pt"),
+    ("🇧🇷 Portuguese (Brazil)", "pt-BR"),
+    ("🇵🇹 Portuguese (Portugal)", "pt-PT"),
     ("🇮🇹 Italian", "it"),
     ("🇷🇺 Russian", "ru"),
     ("🇯🇵 Japanese", "ja"),
@@ -40,6 +43,13 @@ LANGUAGES = [
 ]
 
 LANG_NAME_MAP = {code: label for label, code in LANGUAGES}
+FLAG_TO_LANG = {label.split(" ", 1)[0]: code for label, code in LANGUAGES}
+
+# Map unique UI values to Google Translate API codes
+def normalize_gt_code(code: str) -> str:
+    if code in ("pt-BR", "pt-PT"):
+        return "pt"
+    return code
 
 # --- Data Persistence ---
 def load_data():
@@ -53,6 +63,59 @@ def save_data(data):
         json.dump(data, f, indent=2)
 
 db = load_data()
+
+# --- Shared Role Assignment Helper ---
+async def assign_unlock_role(interaction: discord.Interaction, reason: str) -> str:
+    if not interaction.guild or not isinstance(interaction.user, discord.Member):
+        return ""
+    role = discord.utils.get(interaction.guild.roles, name=UNLOCK_ROLE_NAME)
+    if not role:
+        return ""
+    if role in interaction.user.roles:
+        return f"\n✅ You already have the **{role.name}** role."
+    try:
+        await interaction.user.add_roles(role, reason=reason)
+        return f"\n🔓 You have been given the **{role.name}** role and can now access the server!"
+    except discord.Forbidden:
+        return f"\n⚠️ I couldn't assign the **{role.name}** role (check my role position and Manage Roles permission)."
+
+# --- One-Click Language Dropdown Menu (Persistent) ---
+class LanguageSelect(discord.ui.Select):
+    def __init__(self):
+        options = [
+            discord.SelectOption(
+                label=label.split(" ", 1)[1],  # Full language name
+                emoji=label.split(" ", 1)[0],  # Flag emoji
+                value=code,
+            )
+            for label, code in LANGUAGES
+        ]
+        super().__init__(
+            placeholder="🌍 Click here to choose your preferred language...",
+            min_values=1,
+            max_values=1,
+            options=options[:25],
+            custom_id="persistent_lang_select",
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        selected_code = self.values[0]
+        user_id = str(interaction.user.id)
+        db["users"][user_id] = selected_code
+        save_data(db)
+
+        lang_label = LANG_NAME_MAP.get(selected_code, selected_code)
+        role_note = await assign_unlock_role(interaction, "Selected preferred language via dropdown")
+
+        await interaction.response.send_message(
+            f"✅ Your preferred language has been set to **{lang_label}**!{role_note}",
+            ephemeral=True,
+        )
+
+class LanguageView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)  # Never expires
+        self.add_item(LanguageSelect())
 
 # --- Bot Setup ---
 intents = discord.Intents.default()
@@ -75,6 +138,7 @@ async def get_webhook(channel: discord.TextChannel) -> discord.Webhook:
     return wh
 
 def translate_text(text: str, target_lang: str):
+    gt_target = normalize_gt_code(target_lang)
     try:
         detected = detect(text)
     except Exception:
@@ -86,11 +150,11 @@ def translate_text(text: str, target_lang: str):
     elif detected == "zh-tw":
         detected = "zh-TW"
 
-    if detected == target_lang or detected.startswith(target_lang):
+    if detected == gt_target or detected.startswith(gt_target):
         return None, detected
 
     try:
-        translated = GoogleTranslator(source="auto", target=target_lang).translate(text)
+        translated = GoogleTranslator(source="auto", target=gt_target).translate(text)
         return translated, detected
     except Exception as e:
         print(f"Translation error: {e}")
@@ -99,9 +163,10 @@ def translate_text(text: str, target_lang: str):
 # --- Events ---
 @bot.event
 async def on_ready():
+    bot.add_view(LanguageView())  # Keeps existing dropdowns working after restarts
     await bot.tree.sync()
     print(f"Logged in as {bot.user} (ID: {bot.user.id})")
-    print("Slash commands synced.")
+    print("Slash commands, context menus, and persistent views synced.")
 
 @bot.event
 async def on_member_join(member: discord.Member):
@@ -110,22 +175,23 @@ async def on_member_join(member: discord.Member):
 
     prompt_text = (
         f"Welcome to **{member.guild.name}**, {member.mention}! 🎉\n"
-        f"Please set your preferred language using **`/setlang`** so our translator knows which language you prefer!"
+        f"Tap the menu below to pick your preferred language and unlock the server:"
     )
 
-    # Try sending in the configured welcome channel first
+    view = LanguageView()
+
     if welcome_ch_id:
         channel = member.guild.get_channel(int(welcome_ch_id))
         if channel:
             try:
-                await channel.send(prompt_text)
+                await channel.send(prompt_text, view=view)
                 return
             except discord.Forbidden:
                 pass
 
     # Fallback: DM the new member
     try:
-        await member.send(prompt_text)
+        await member.send(prompt_text, view=view)
     except discord.Forbidden:
         pass
 
@@ -138,7 +204,6 @@ async def on_message(message: discord.Message):
     target_lang = db["channels"].get(ch_id)
 
     if target_lang:
-        # Run blocking translation in a thread
         translated, detected = await asyncio.to_thread(translate_text, message.content, target_lang)
 
         if translated and translated.strip().lower() != message.content.strip().lower():
@@ -161,10 +226,101 @@ async def on_message(message: discord.Message):
 
     await bot.process_commands(message)
 
+@bot.event
+async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
+    if not payload.guild_id or payload.member is None or payload.member.bot:
+        return
+
+    emoji = str(payload.emoji)
+    target_code = FLAG_TO_LANG.get(emoji)
+    if not target_code:
+        return
+
+    channel = bot.get_channel(payload.channel_id)
+    if not channel:
+        return
+
+    try:
+        message = await channel.fetch_message(payload.message_id)
+    except (discord.NotFound, discord.Forbidden):
+        return
+
+    if not message.content:
+        return
+
+    translated, detected = await asyncio.to_thread(translate_text, message.content, target_code)
+    if not translated:
+        return
+
+    target_name = LANG_NAME_MAP.get(target_code, target_code)
+    embed = discord.Embed(
+        description=translated,
+        color=discord.Color.blurple(),
+    )
+    embed.set_author(
+        name=message.author.display_name,
+        icon_url=message.author.display_avatar.url,
+    )
+    embed.add_field(
+        name="Original Message",
+        value=f"[Jump to message]({message.jump_url})",
+        inline=False,
+    )
+    embed.set_footer(text=f"Translated from {detected} → {target_name}")
+
+    try:
+        await payload.member.send(embed=embed)
+    except discord.Forbidden:
+        pass
+
+# --- Context Menu (Right-Click / Long-Press → Apps → Translate Message) ---
+@bot.tree.context_menu(name="Translate Message")
+async def translate_context_menu(interaction: discord.Interaction, message: discord.Message):
+    if not message.content:
+        await interaction.response.send_message(
+            "That message has no text to translate.", ephemeral=True
+        )
+        return
+
+    await interaction.response.defer(ephemeral=True)
+    user_id = str(interaction.user.id)
+    target_code = db["users"].get(user_id, "en")
+    target_name = LANG_NAME_MAP.get(target_code, target_code)
+
+    translated, detected = await asyncio.to_thread(translate_text, message.content, target_code)
+
+    if not translated:
+        await interaction.followup.send(
+            f"This message is already in **{target_name}** (or its language couldn't be detected).",
+            ephemeral=True,
+        )
+        return
+
+    embed = discord.Embed(
+        description=translated,
+        color=discord.Color.blurple(),
+    )
+    embed.set_author(
+        name=message.author.display_name,
+        icon_url=message.author.display_avatar.url,
+    )
+    embed.set_footer(text=f"Translated from {detected} → {target_name}")
+
+    await interaction.followup.send(embed=embed, ephemeral=True)
+
 # --- Slash Commands ---
 LANG_CHOICES = [
     app_commands.Choice(name=label, value=code) for label, code in LANGUAGES
 ]
+
+@bot.tree.command(name="langpanel", description="Post a permanent clickable language picker menu")
+@app_commands.checks.has_permissions(manage_guild=True)
+async def langpanel(interaction: discord.Interaction):
+    await interaction.response.send_message(
+        "🌍 **Select your preferred language below:**\n"
+        "*(Choosing a language unlocks the server — only you will see the confirmation message.)*",
+        view=LanguageView(),
+    )
 
 @bot.tree.command(name="setlang", description="Choose your preferred language")
 @app_commands.describe(language="Pick your preferred language from the list")
@@ -173,8 +329,11 @@ async def setlang(interaction: discord.Interaction, language: app_commands.Choic
     user_id = str(interaction.user.id)
     db["users"][user_id] = language.value
     save_data(db)
+
+    role_note = await assign_unlock_role(interaction, "Selected preferred language via /setlang")
+
     await interaction.response.send_message(
-        f"✅ Your preferred language has been set to **{language.name}**.",
+        f"✅ Your preferred language has been set to **{language.name}**!{role_note}",
         ephemeral=True,
     )
 
@@ -205,18 +364,18 @@ async def stoptranslate(interaction: discord.Interaction):
             "Auto-translation is not currently active in this channel.", ephemeral=True
         )
 
-@bot.tree.command(name="setwelcome", description="Set the channel where new members get the /setlang welcome prompt")
+@bot.tree.command(name="setwelcome", description="Set the channel where new members get the welcome language menu")
 @app_commands.checks.has_permissions(manage_guild=True)
 async def setwelcome(interaction: discord.Interaction, channel: discord.TextChannel):
     guild_id = str(interaction.guild_id)
     db["welcome_channel"][guild_id] = str(channel.id)
     save_data(db)
     await interaction.response.send_message(
-        f"👋 New member language prompts will now be sent in {channel.mention}."
+        f"👋 New member language menus will now be sent in {channel.mention}."
     )
 
 @bot.tree.command(name="tr", description="Quickly translate any text on demand")
-@app_commands.describe(text="Text to translate", language="Target language (defaults to your saved /setlang)")
+@app_commands.describe(text="Text to translate", language="Target language (defaults to your saved language)")
 @app_commands.choices(language=LANG_CHOICES)
 async def tr(
     interaction: discord.Interaction,
